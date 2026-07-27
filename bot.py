@@ -57,6 +57,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import time as dt_time
+from datetime import datetime, timezone
 
 import cv2
 import numpy as np
@@ -181,6 +182,14 @@ _stats = {
     "kept": 0,
     "deleted": 0,
 }
+
+# When the current stats tally started accumulating. Reset to "now" both at
+# process startup and after every digest is sent, so the digest always
+# reports the exact window it covers — including cases where the process
+# restarted partway through a day (whether from a deploy or a crash), which
+# would otherwise make a low count look like a quiet day rather than lost
+# uptime.
+_stats_period_start = datetime.now(timezone.utc)
 
 # Set once each client is up. Deletion is routed by which listener spotted
 # the photo: _ptb_bot_ref deletes Bot-API-seen (human) photos, _userbot_client_ref
@@ -637,12 +646,21 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def daily_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _stats_period_start
+
     received = _stats["received"]
     kept = _stats["kept"]
     deleted = _stats["deleted"]
 
+    period_start = _stats_period_start
+    period_end = datetime.now(timezone.utc)
+    period_label = (
+        f"{period_start.strftime('%Y-%m-%d %H:%M')} - {period_end.strftime('%Y-%m-%d %H:%M')} UTC"
+    )
+
     text = (
         "Daily Summary\n"
+        f"Period: {period_label}\n"
         f"Total images received: {received}\n"
         f"Classified as human/vehicle (kept): {kept}\n"
         f"Filtered out as animal/empty/duplicate (deleted): {deleted}"
@@ -651,8 +669,8 @@ async def daily_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         await context.bot.send_message(chat_id=DAILY_SUMMARY_CHAT_ID, text=text)
         logger.info(
-            "Daily summary sent to chat %s (received=%d, kept=%d, deleted=%d)",
-            DAILY_SUMMARY_CHAT_ID, received, kept, deleted,
+            "Daily summary sent to chat %s (period=%s, received=%d, kept=%d, deleted=%d)",
+            DAILY_SUMMARY_CHAT_ID, period_label, received, kept, deleted,
         )
     except Exception as exc:
         logger.warning("Failed to send daily summary to chat %s: %s", DAILY_SUMMARY_CHAT_ID, exc)
@@ -660,6 +678,7 @@ async def daily_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     _stats["received"] = 0
     _stats["kept"] = 0
     _stats["deleted"] = 0
+    _stats_period_start = period_end
 
 
 async def run_bot() -> None:
