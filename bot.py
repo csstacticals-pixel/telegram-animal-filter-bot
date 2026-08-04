@@ -73,8 +73,15 @@ from PytorchWildlife.models import detection as pw_detection
 # Get this from @BotFather after running /newbot
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "PASTE_YOUR_BOT_TOKEN_HERE")
 
-# MegaDetectorV6 version. "MDV6-yolov10-c" is the smallest/fastest variant.
-MEGADETECTOR_VERSION = "MDV6-yolov10-c"
+# MegaDetectorV6 version. Variants come in "-c" (Compact, fastest/smallest)
+# and "-e" (Extra, larger/slower but meaningfully better recall on small or
+# distant subjects). Switched from MDV6-yolov10-c to MDV6-yolov10-e after a
+# real vehicle at Mushara Water Hole (small in frame, far from camera) was
+# missed by every frame of the burst under the compact model — none of the
+# four frames found so much as a low-confidence vehicle box. The Hobby-plan
+# 8 GB memory ceiling gives enough headroom to afford the larger model's
+# extra CPU/memory cost.
+MEGADETECTOR_VERSION = "MDV6-yolov10-e"
 
 # Minimum confidence to trust a detection.
 CONFIDENCE_THRESHOLD = 0.25
