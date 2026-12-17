@@ -57,7 +57,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import time as dt_time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import cv2
 import numpy as np
@@ -128,6 +128,27 @@ _daily_summary_chat_id_raw = os.environ.get("DAILY_SUMMARY_CHAT_ID", _health_che
 DAILY_SUMMARY_CHAT_ID = int(_daily_summary_chat_id_raw) if _daily_summary_chat_id_raw else None
 DAILY_SUMMARY_HOUR_UTC = int(os.environ.get("DAILY_SUMMARY_HOUR_UTC", "6"))
 
+# --- Silence watchdog --------------------------------------------------------
+# Posts one text message to the group if no photos have been received for a
+# while, and one "restored" message when photos resume. Catches faults upstream
+# of this service (internet line at Okaukuejo, Gmail, Apps Script trigger).
+# The threshold is shorter by day than by night, because genuinely quiet nights
+# are normal in the park. Namibia is UTC+2 all year (no daylight saving).
+SILENCE_ALERT_ENABLED = os.environ.get("SILENCE_ALERT_ENABLED", "true").strip().lower() == "true"
+SILENCE_ALERT_HOURS_DAY = float(os.environ.get("SILENCE_ALERT_HOURS_DAY", "4"))
+SILENCE_ALERT_HOURS_NIGHT = float(os.environ.get("SILENCE_ALERT_HOURS_NIGHT", "10"))
+SILENCE_DAY_START_HOUR = int(os.environ.get("SILENCE_DAY_START_HOUR", "6"))   # local time
+SILENCE_DAY_END_HOUR = int(os.environ.get("SILENCE_DAY_END_HOUR", "20"))      # local time
+SILENCE_CHECK_SECONDS = 300
+NAMIBIA_TZ = timezone(timedelta(hours=2))
+
+# --- External dead-man's switch (optional) ----------------------------------
+# If set (e.g. a Healthchecks.io ping URL), this service pings it every 5
+# minutes. If the pings stop, that service alerts you - covering the case where
+# this whole service is down and cannot post anything itself.
+HEARTBEAT_PING_URL = os.environ.get("HEARTBEAT_PING_URL", "").strip()
+HEARTBEAT_INTERVAL_SECONDS = 300
+
 # --- Userbot listener (Telethon) — sees photos posted by OTHER bots --------
 # Needed because Telegram's Bot API never delivers a bot messages authored
 # by a different bot. Get TELETHON_API_ID / TELETHON_API_HASH once, for
@@ -197,6 +218,16 @@ _stats = {
 # would otherwise make a low count look like a quiet day rather than lost
 # uptime.
 _stats_period_start = datetime.now(timezone.utc)
+
+# Silence watchdog state. Starts at service start, so after a redeploy a
+# silence is only reported once it has lasted a full threshold since startup.
+_last_photo_at = datetime.now(timezone.utc)
+_silence_alerted = False
+
+
+def _mark_photo_received() -> None:
+    global _last_photo_at
+    _last_photo_at = datetime.now(timezone.utc)
 
 # Set once each client is up. Deletion is routed by which listener spotted
 # the photo: _ptb_bot_ref deletes Bot-API-seen (human) photos, _userbot_client_ref
@@ -567,6 +598,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     _stats["received"] += 1
+    _mark_photo_received()
     caption_source_key = extract_caption_source_key(message)
 
     photo = message.photo[-1]
@@ -624,6 +656,7 @@ async def handle_userbot_photo(event) -> None:
         return
 
     _stats["received"] += 1
+    _mark_photo_received()
     caption_source_key = normalize_source_text(getattr(event.message, "message", None))
 
     tmp_path = tempfile.mktemp(suffix=".jpg")
@@ -650,6 +683,56 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.info("Health check sent to chat %s", HEALTH_CHECK_CHAT_ID)
     except Exception as exc:
         logger.warning("Failed to send health check to chat %s: %s", HEALTH_CHECK_CHAT_ID, exc)
+
+
+def _silence_threshold_hours(now_utc: datetime) -> float:
+    local_hour = now_utc.astimezone(NAMIBIA_TZ).hour
+    if SILENCE_DAY_START_HOUR <= local_hour < SILENCE_DAY_END_HOUR:
+        return SILENCE_ALERT_HOURS_DAY
+    return SILENCE_ALERT_HOURS_NIGHT
+
+
+async def silence_watchdog_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _silence_alerted
+
+    now = datetime.now(timezone.utc)
+    idle = now - _last_photo_at
+    threshold_hours = _silence_threshold_hours(now)
+    last_local = _last_photo_at.astimezone(NAMIBIA_TZ).strftime("%Y-%m-%d %H:%M")
+
+    if idle >= timedelta(hours=threshold_hours) and not _silence_alerted:
+        idle_hours = idle.total_seconds() / 3600
+        text = (
+            f"No images received for {idle_hours:.1f} hours. "
+            f"Last image: {last_local} (Namibia time)."
+        )
+        try:
+            await context.bot.send_message(chat_id=DAILY_SUMMARY_CHAT_ID, text=text)
+            _silence_alerted = True  # only mark as alerted once the message was actually sent
+            logger.info("Silence alert sent to chat %s (idle %.1f h)", DAILY_SUMMARY_CHAT_ID, idle_hours)
+        except Exception as exc:
+            logger.warning("Failed to send silence alert to chat %s: %s", DAILY_SUMMARY_CHAT_ID, exc)
+
+    elif _silence_alerted and idle < timedelta(minutes=30):
+        try:
+            await context.bot.send_message(
+                chat_id=DAILY_SUMMARY_CHAT_ID,
+                text="Image feed restored: new images are being received.",
+            )
+            _silence_alerted = False
+            logger.info("Silence cleared notice sent to chat %s", DAILY_SUMMARY_CHAT_ID)
+        except Exception as exc:
+            logger.warning("Failed to send silence-cleared notice to chat %s: %s", DAILY_SUMMARY_CHAT_ID, exc)
+
+
+async def heartbeat_ping_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Ping the external dead-man's switch (best effort, never raises)."""
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            await client.get(HEARTBEAT_PING_URL)
+    except Exception as exc:
+        logger.warning("Heartbeat ping failed: %s", exc)
 
 
 async def daily_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -729,6 +812,23 @@ async def run_bot() -> None:
         )
     else:
         logger.info("Daily summary disabled (DAILY_SUMMARY_CHAT_ID not set)")
+
+    if SILENCE_ALERT_ENABLED and DAILY_SUMMARY_CHAT_ID:
+        application.job_queue.run_repeating(
+            silence_watchdog_job, interval=SILENCE_CHECK_SECONDS, first=SILENCE_CHECK_SECONDS,
+        )
+        logger.info(
+            "Silence watchdog enabled: alert after %.1f h (day, %02d:00-%02d:00 Namibia) or %.1f h (night) with no images",
+            SILENCE_ALERT_HOURS_DAY, SILENCE_DAY_START_HOUR, SILENCE_DAY_END_HOUR, SILENCE_ALERT_HOURS_NIGHT,
+        )
+    else:
+        logger.info("Silence watchdog disabled")
+
+    if HEARTBEAT_PING_URL:
+        application.job_queue.run_repeating(
+            heartbeat_ping_job, interval=HEARTBEAT_INTERVAL_SECONDS, first=30,
+        )
+        logger.info("External heartbeat ping enabled (every %d s)", HEARTBEAT_INTERVAL_SECONDS)
 
     if DEDUPE_WINDOW_SECONDS > 0:
         logger.info(
